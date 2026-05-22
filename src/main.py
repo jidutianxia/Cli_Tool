@@ -23,12 +23,24 @@ from pathlib import Path
 import typer
 from pygments.lexers import guess_lexer, guess_lexer_for_filename
 from pygments.util import ClassNotFound
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    SpinnerColumn,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+)
 
 from .config import CliOverrides, load_config
 from .file_scanner import apply_ignore, collect_files, filter_extensions, load_ignore_spec
+from .logging_utils import console, get_logger, setup_logging
 from .model_client import ModelClient, ModelOutputError, extract_code_from_response, validate_model_output
 from .prompt import load_prompt, render_prompt
 from .writer import compile_python_file, extract_range, merge_range, safe_write, unified_diff
+
+logger = get_logger(__name__)
 
 # Typer 应用实例
 app = typer.Typer(add_completion=False, help="批量代码重写工具 - 使用 LLM 批量转换源代码文件")
@@ -149,12 +161,17 @@ def run(
     keep_backup: bool = typer.Option(True, "--keep-backup/--no-backup", help="写回时保留备份文件"),
     range: str | None = typer.Option(None, "--range", help="1-based 行范围，格式: start:end"),
     py_compile_check: bool | None = typer.Option(None, "--py-compile/--no-py-compile", help="对 Python 文件执行编译检查"),
+    verbose: bool = typer.Option(False, "--verbose", "-v", help="启用 DEBUG 级别日志"),
+    quiet: bool = typer.Option(False, "--quiet", "-q", help="只输出警告与错误"),
 ):
     """批量代码重写工作流主命令。
 
     默认以 dry-run 模式运行，只显示 diff 不写回文件。
     使用 --no-dry-run 启用实际写回。
     """
+    # 初始化日志（必须最先执行）
+    setup_logging(verbose=verbose, quiet=quiet)
+
     # 构建 CLI 覆盖参数
     overrides = CliOverrides(
         model=model,
@@ -182,56 +199,76 @@ def run(
     candidates = filter_extensions(candidates, config.default_extensions)
     candidates = apply_ignore(candidates, load_ignore_spec())
 
-    typer.echo(f"[INFO] 文件数={len(candidates)} dry_run={config.dry_run_default} 模型={config.model}")
+    logger.info("文件数=%d dry_run=%s 模型=%s", len(candidates), config.dry_run_default, config.model)
     if not candidates:
-        typer.echo("[INFO] 没有匹配的文件")
+        logger.warning("没有匹配的文件")
         return
 
     # 并发处理文件
     results: list[dict] = []
     failures: list[dict] = []
 
-    with ThreadPoolExecutor(max_workers=config.max_workers) as executor:
-        future_to_file = {
-            executor.submit(
-                process_file,
-                file_path,
-                task=task,
-                prompt_file=prompt_file,
-                prompt_text=prompt_text,
-                model_client=model_client,
-                diff_only=diff_only,
-                dry_run=config.dry_run_default,
-                keep_backup=keep_backup,
-                range_spec=range,
-                py_compile_check=config.py_compile_check,
-            ): file_path
-            for file_path in candidates
-        }
+    progress_columns = (
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TextColumn("•"),
+        TimeElapsedColumn(),
+        TextColumn("•"),
+        TimeRemainingColumn(),
+    )
 
-        # 按完成顺序收集结果
-        for future in as_completed(future_to_file):
-            file_path = future_to_file[future]
-            try:
-                results.append(future.result())
-            except ModelOutputError as exc:
-                failures.append({"file": str(file_path), "error": f"输出校验失败: {exc}"})
-            except Exception as exc:
-                failures.append({"file": str(file_path), "error": str(exc)})
+    with Progress(*progress_columns, console=console, transient=False) as progress:
+        task_id = progress.add_task("处理文件", total=len(candidates))
 
-    # 输出结果
+        with ThreadPoolExecutor(max_workers=config.max_workers) as executor:
+            future_to_file = {
+                executor.submit(
+                    process_file,
+                    file_path,
+                    task=task,
+                    prompt_file=prompt_file,
+                    prompt_text=prompt_text,
+                    model_client=model_client,
+                    diff_only=diff_only,
+                    dry_run=config.dry_run_default,
+                    keep_backup=keep_backup,
+                    range_spec=range,
+                    py_compile_check=config.py_compile_check,
+                ): file_path
+                for file_path in candidates
+            }
+
+            # 按完成顺序收集结果
+            for future in as_completed(future_to_file):
+                file_path = future_to_file[future]
+                try:
+                    result = future.result()
+                    results.append(result)
+                    logger.debug("处理完成: %s (written=%s)", result["file"], result["written"])
+                except ModelOutputError as exc:
+                    failures.append({"file": str(file_path), "error": f"输出校验失败: {exc}"})
+                    logger.error("输出校验失败 %s: %s", file_path, exc)
+                except Exception as exc:
+                    failures.append({"file": str(file_path), "error": str(exc)})
+                    logger.exception("处理失败 %s", file_path)
+                finally:
+                    progress.advance(task_id)
+
+    # 输出结果（直接走 console，避免被 quiet 抑制）
     for result in results:
-        typer.echo(f"\n{'='*60}")
-        typer.echo(f"[FILE] {result['file']}")
-        typer.echo(f"[PROMPT] {result['prompt_source']}")
-        typer.echo(result["diff"] or "[NO DIFF] 无变更")
-        typer.echo(f"[WRITE] {'已写回' if result['written'] else '未写回 (dry-run)'}")
+        console.rule()
+        console.print(f"[FILE] {result['file']}")
+        console.print(f"[PROMPT] {result['prompt_source']}")
+        console.print(result["diff"] or "[NO DIFF] 无变更")
+        console.print(f"[WRITE] {'已写回' if result['written'] else '未写回 (dry-run)'}")
 
     # 输出摘要
-    typer.echo(f"\n{'='*60}")
-    typer.echo(f"[SUMMARY] 成功={len(results)} 失败={len(failures)}")
+    console.rule()
+    logger.info("成功=%d 失败=%d", len(results), len(failures))
     for failure in failures:
-        typer.echo(f"[ERROR] {failure['file']}: {failure['error']}")
+        logger.error("%s: %s", failure["file"], failure["error"])
 
 
 if __name__ == "__main__":

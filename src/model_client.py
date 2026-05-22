@@ -29,6 +29,10 @@ from openai import (
     RateLimitError,
 )
 
+from .logging_utils import get_logger
+
+logger = get_logger(__name__)
+
 
 # ============================================================
 # 自定义异常
@@ -95,33 +99,56 @@ class ModelClient:
         """
         attempt = 0
         while True:
+            started_at = time.monotonic()
             try:
                 response = self._client.chat.completions.create(
                     model=self._model,
                     messages=[{"role": "user", "content": prompt}],
                     timeout=self._timeout_seconds,
                 )
+                elapsed = time.monotonic() - started_at
                 content = response.choices[0].message.content or ""
+
+                usage = getattr(response, "usage", None)
+                if usage is not None:
+                    logger.info(
+                        "API 调用成功 model=%s 耗时=%.2fs tokens(prompt/completion/total)=%s/%s/%s",
+                        self._model,
+                        elapsed,
+                        getattr(usage, "prompt_tokens", "?"),
+                        getattr(usage, "completion_tokens", "?"),
+                        getattr(usage, "total_tokens", "?"),
+                    )
+                else:
+                    logger.info("API 调用成功 model=%s 耗时=%.2fs (无 usage 字段)", self._model, elapsed)
                 return content
 
-            except RateLimitError:
+            except RateLimitError as exc:
                 # 限流：使用较长的退避上限
                 attempt += 1
                 if attempt >= self._max_retries:
+                    logger.error("API 限流重试耗尽 attempts=%d err=%s", attempt, exc)
                     raise
                 delay = self._backoff_delay(attempt, base=2.0, cap=60.0)
+                logger.warning("API 限流，第 %d 次重试，等待 %.2fs", attempt, delay)
                 time.sleep(delay)
 
-            except (APITimeoutError, APIConnectionError, InternalServerError):
+            except (APITimeoutError, APIConnectionError, InternalServerError) as exc:
                 # 网络/服务端临时故障：标准退避
                 attempt += 1
                 if attempt >= self._max_retries:
+                    logger.error("API 临时故障重试耗尽 attempts=%d err=%s", attempt, exc)
                     raise
                 delay = self._backoff_delay(attempt, base=1.0, cap=30.0)
+                logger.warning(
+                    "API 临时故障 (%s)，第 %d 次重试，等待 %.2fs",
+                    type(exc).__name__, attempt, delay,
+                )
                 time.sleep(delay)
 
-            except (BadRequestError, AuthenticationError):
+            except (BadRequestError, AuthenticationError) as exc:
                 # 客户端错误：不可恢复，立即抛出
+                logger.error("API 客户端错误，不可重试: %s", exc)
                 raise
 
 
